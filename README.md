@@ -15,8 +15,8 @@
 1. **M2 本机 Clash Verge 与路由器 OpenClash 构成两层代理。**  
    路由器虽然配置了 M2 bypass，但 OpenClash 生成的 fake-IP `198.18.0.0/16` 规则排在内置 bypass 前面，部分 WebSocket/TLS traffic 仍会先被路由器截获，导致 Codex Remote 反复 `ECONNRESET`。
 
-2. **移动 5G CPE 没有向 C8-688 下发可用的 IPv6 delegated prefix。**  
-   C8-688 必须通过 RA / DHCPv6 / NDP relay 把同一个上游 `/64` 延伸到 LAN。厂商固件内的 `odhcpd-ipv6only 2021` 存在 cold-boot timing 及 macOS NDP source 兼容问题，M2 虽然收到 global IPv6，却没有正确的 `/128` return route 和 WAN NDP proxy；Tailscale 因而退回 DERP，SSH TUI 延迟很高。
+2. **C8-688 本身就是移动 5G CPE；其内置 modem 只提供 public `/64`，没有提供可用的 IPv6 delegated prefix。**
+   `192.168.66.1` 是 C8-688 的 OpenWrt 管理面，`192.168.8.1` 是同一设备内的 modem/data interface，并非另一台上游路由器。C8-688 必须通过 RA / DHCPv6 / NDP relay 把 modem 获得的同一个 `/64` 延伸到 LAN。厂商固件内的 `odhcpd-ipv6only 2021` 存在 cold-boot timing 及 macOS NDP source 兼容问题，M2 虽然收到 global IPv6，却可能没有正确的 `/128` return route 和 WAN NDP proxy；Tailscale 因而退回 DERP，SSH TUI 延迟很高。
 
 手机 hotspot 看似“一次解决全部问题”，是因为它同时：
 
@@ -46,6 +46,7 @@ Codex Remote：稳定
 tailscale netcheck：IPv6: yes
 tailscale status：远端设备为 direct，不是 relay "..."
 SSH：建连通常低于 1 秒，RTT 通常为几十毫秒
+100-packet loss test：应接近 0%；不能只凭 `direct` 判断链路健康
 ```
 
 ---
@@ -1016,6 +1017,7 @@ ip -6 neigh show proxy dev eth1
 tailscale netcheck
 tailscale status
 tailscale ping -c 5 <REMOTE_TAILSCALE_HOST>
+ping -c 100 <REMOTE_TAILSCALE_IP>
 ```
 
 期望：
@@ -1025,6 +1027,34 @@ UDP: true
 IPv6: yes
 remote host: direct [...]:41641
 ```
+
+#### `direct` 不等于链路健康
+
+Tailscale 显示 `direct` 只代表双方已经建立 UDP 直连，不代表跨运营商公网路径没有丢包。实测曾出现：
+
+```text
+Tailscale：IPv6 direct
+RTT：通常为几十毫秒
+100-packet loss：约 10%–30%
+SSH：间歇停顿、建连偶尔超过数秒
+```
+
+因此验收必须加入较长样本，而不是只执行 5 次 `tailscale ping`。以下阈值只作为运维判断参考：
+
+- `0%` 最理想；
+- 持续高于 `2%` 应继续定位；
+- 持续达到 `10%` 或以上，通常已不适合交互式 SSH / TUI。
+
+建议按同一时间窗口比较：
+
+1. M2 到远端 Tailscale IP 的 100-packet loss；
+2. M2 到普通公网 IPv6 target 的 loss；
+3. 远端同一 LAN 内设备之间的 loss；
+4. 10 次 SSH 建连时间。
+
+如当前 M2 IPv6 已同时具备 LAN `/128` route 和 WAN NDP proxy，而同一远端 LAN 内测试正常，问题更可能位于移动网络到远端宽带的跨运营商 IPv6 path，而不是 OpenClash、SSH 或 Tailscale 配置。
+
+可以做一次受控 modem reconnect 作为 A/B，但必须先记录 baseline，并在重连后重新验证 WAN6、prefix、`/128` route、NDP proxy、100-packet loss 及 Codex proxy。最多尝试一至两次；如只取得轻微或不稳定改善，应停止循环重拨，避免频繁中断工作。
 
 如见到：
 
@@ -1065,6 +1095,7 @@ curl -x http://127.0.0.1:<CLASH_MIXED_PORT> \
 | E | restart `odhcpd` | `/128` route和 proxy是否出现 |
 | F | OpenClash restart | bypass rule顺序是否保持 |
 | G | Router reboot | static lease、guards、IPv6 direct是否自动恢复 |
+| H | 100-packet loss + 10次 SSH建连 | direct path是否实际可交互使用 |
 
 手机 hotspot只可作为对照，不能单独证明是节点、OpenClash或运营商问题，因为它同时改变多个变量。
 
@@ -1113,12 +1144,14 @@ tailscale ping -c 5 <REMOTE_TAILSCALE_HOST>
 | Codex Remote反复断线 | M2 traffic仍被 router OpenClash截获 | rule order、bypass counter、停 OpenClash A/B |
 | 手机 hotspot正常，CPE Wi-Fi失败 | Router OpenClash路径或 CPE IPv6 relay | 分开测试 Codex proxy与 Tailscale IPv6 |
 | M2有 global IPv6但 Tailscale显示 IPv6 no | 缺 `/128` route / WAN NDP proxy | `ip -6 route`、`ip -6 neigh show proxy` |
-| x330 SSH TUI卡 | Tailscale走 DERP | `tailscale status`、`tailscale ping` |
+| x330 SSH TUI卡 | Tailscale走 DERP，或虽为 direct 但跨运营商 path高丢包 | `tailscale status`、100-packet loss、10次 SSH建连 |
 | reboot后 IPv6回退 | 旧 odhcpd cold-boot race / ULA source | log、guard process、br-lan ULA |
 | 停 OpenClash后全网断网 | dnsmasq仍指向 `127.0.0.1#7874` | DNS listener及 `/etc/config/dhcp` |
 | LuCI没有 OpenClash菜单 | 魔改 controller / cache | `grep Outofnetwork`、清 LuCI cache |
 | `Error: Config Not Found` | 没有 YAML | `/etc/openclash/config/` |
 | CLI curl证书错配 | CLI没使用本机 Clash system proxy | `curl -x ...` 对照 |
+
+同一远端 LAN 内的设备改为 SSH jump host，通常不能绕过「移动网络到该远端宽带」的坏路径，因为最差的一段公网链路仍然相同。只有 jump host 另有稳定的 relay、VPS tunnel、第二 ISP 或不同公网入口时，才可能带来改善。
 
 ---
 
